@@ -1,4 +1,21 @@
-use movie_ticketing;
+USE movie_ticketing;
+
+-- ============================================
+-- DROP EXISTING PROCEDURES, FUNCTIONS, AND TRIGGERS
+-- ============================================
+DROP PROCEDURE IF EXISTS GetAvailableSeats;
+DROP PROCEDURE IF EXISTS CreateBooking;
+DROP PROCEDURE IF EXISTS GetUserBookings;
+DROP PROCEDURE IF EXISTS CancelBooking;
+DROP PROCEDURE IF EXISTS UpdatePaymentStatus;
+DROP FUNCTION IF EXISTS CalculateTheatreRevenue;
+DROP FUNCTION IF EXISTS GetMovieBookingCount;
+DROP FUNCTION IF EXISTS IsSeatAvailable;
+DROP TRIGGER IF EXISTS after_booking_insert;
+DROP TRIGGER IF EXISTS after_ticket_insert;
+DROP TRIGGER IF EXISTS before_ticket_insert;
+DROP TRIGGER IF EXISTS before_booking_delete;
+DROP TABLE IF EXISTS BookingLog;
 
 -- ============================================
 -- STORED PROCEDURES
@@ -8,10 +25,17 @@ use movie_ticketing;
 DELIMITER //
 CREATE PROCEDURE GetAvailableSeats(IN p_show_id INT)
 BEGIN
+    DECLARE v_screen_id INT;
+    
+    -- Get screen_id for the show
+    SELECT screen_id INTO v_screen_id
+    FROM ShowTable
+    WHERE show_id = p_show_id;
+    
+    -- Return available seats
     SELECT s.seat_id, s.seat_number, s.seat_type, s.price
     FROM Seat s
-    INNER JOIN ShowTable st ON s.screen_id = st.screen_id
-    WHERE st.show_id = p_show_id
+    WHERE s.screen_id = v_screen_id
     AND s.seat_id NOT IN (
         SELECT t.seat_id 
         FROM Ticket t
@@ -27,19 +51,19 @@ DELIMITER //
 CREATE PROCEDURE CreateBooking(
     IN p_user_id INT,
     IN p_show_id INT,
-    IN p_seat_ids VARCHAR(255),
+    IN p_seat_ids TEXT,
     OUT p_booking_id INT,
     OUT p_total_amount DECIMAL(10,2)
 )
 BEGIN
-    DECLARE seat_id_val INT;
-    DECLARE done INT DEFAULT FALSE;
-    DECLARE seat_cursor CURSOR FOR 
-        SELECT CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(p_seat_ids, ',', numbers.n), ',', -1) AS UNSIGNED) AS seat_id
-        FROM (SELECT 1 n UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 
-              UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9 UNION SELECT 10) numbers
-        WHERE CHAR_LENGTH(p_seat_ids) - CHAR_LENGTH(REPLACE(p_seat_ids, ',', '')) >= numbers.n - 1;
-    DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = TRUE;
+    DECLARE v_seat_id INT;
+    DECLARE v_seat_price DECIMAL(10,2);
+    DECLARE v_pos INT;
+    DECLARE v_remaining TEXT;
+    
+    -- Initialize
+    SET p_total_amount = 0;
+    SET v_remaining = p_seat_ids;
     
     -- Create booking
     INSERT INTO Booking (user_id, show_id, booking_date)
@@ -47,24 +71,30 @@ BEGIN
     
     SET p_booking_id = LAST_INSERT_ID();
     
-    -- Add tickets for each seat
-    OPEN seat_cursor;
-    read_loop: LOOP
-        FETCH seat_cursor INTO seat_id_val;
-        IF done THEN
-            LEAVE read_loop;
+    -- Process each seat_id from comma-separated string
+    WHILE LENGTH(v_remaining) > 0 DO
+        SET v_pos = LOCATE(',', v_remaining);
+        
+        IF v_pos > 0 THEN
+            SET v_seat_id = CAST(SUBSTRING(v_remaining, 1, v_pos - 1) AS UNSIGNED);
+            SET v_remaining = SUBSTRING(v_remaining, v_pos + 1);
+        ELSE
+            SET v_seat_id = CAST(v_remaining AS UNSIGNED);
+            SET v_remaining = '';
         END IF;
         
+        -- Get seat price
+        SELECT price INTO v_seat_price
+        FROM Seat
+        WHERE seat_id = v_seat_id;
+        
+        -- Add to total
+        SET p_total_amount = p_total_amount + v_seat_price;
+        
+        -- Create ticket (trigger will update payment amount)
         INSERT INTO Ticket (booking_id, seat_id)
-        VALUES (p_booking_id, seat_id_val);
-    END LOOP;
-    CLOSE seat_cursor;
-    
-    -- Calculate total amount
-    SELECT SUM(s.price) INTO p_total_amount
-    FROM Ticket t
-    INNER JOIN Seat s ON t.seat_id = s.seat_id
-    WHERE t.booking_id = p_booking_id;
+        VALUES (p_booking_id, v_seat_id);
+    END WHILE;
 END //
 DELIMITER ;
 
@@ -74,13 +104,14 @@ CREATE PROCEDURE GetUserBookings(IN p_user_id INT)
 BEGIN
     SELECT 
         b.booking_id,
-        m.title AS movie_name,
+        m.title,
         t.theatre_name,
         st.showdate,
         st.show_time,
-        GROUP_CONCAT(s.seat_number) AS seats,
+        GROUP_CONCAT(s.seat_number ORDER BY s.seat_number SEPARATOR ', ') AS seats,
         p.amount,
-        p.status AS payment_status
+        p.status,
+        b.booking_date
     FROM Booking b
     INNER JOIN ShowTable st ON b.show_id = st.show_id
     INNER JOIN Movie m ON st.movie_id = m.movie_id
@@ -90,7 +121,7 @@ BEGIN
     LEFT JOIN Seat s ON tk.seat_id = s.seat_id
     LEFT JOIN Payment p ON b.booking_id = p.booking_id
     WHERE b.user_id = p_user_id
-    GROUP BY b.booking_id
+    GROUP BY b.booking_id, m.title, t.theatre_name, st.showdate, st.show_time, p.amount, p.status, b.booking_date
     ORDER BY b.booking_date DESC;
 END //
 DELIMITER ;
@@ -107,10 +138,28 @@ BEGIN
     SET status = 'Cancelled' 
     WHERE booking_id = p_booking_id;
     
-    -- Delete booking
+    -- Delete booking (will trigger before_booking_delete)
     DELETE FROM Booking WHERE booking_id = p_booking_id;
     
     SELECT 'Booking cancelled successfully' AS message;
+END //
+DELIMITER ;
+
+-- 5. Procedure to update payment status
+DELIMITER //
+CREATE PROCEDURE UpdatePaymentStatus(
+    IN p_booking_id INT,
+    IN p_payment_method VARCHAR(20),
+    IN p_status VARCHAR(20)
+)
+BEGIN
+    UPDATE Payment
+    SET payment_method = p_payment_method,
+        status = p_status,
+        payment_date = NOW()
+    WHERE booking_id = p_booking_id;
+    
+    SELECT 'Payment updated successfully' AS message;
 END //
 DELIMITER ;
 
@@ -123,6 +172,7 @@ DELIMITER //
 CREATE FUNCTION CalculateTheatreRevenue(p_theatre_id INT)
 RETURNS DECIMAL(10,2)
 DETERMINISTIC
+READS SQL DATA
 BEGIN
     DECLARE total_revenue DECIMAL(10,2);
     
@@ -143,6 +193,7 @@ DELIMITER //
 CREATE FUNCTION GetMovieBookingCount(p_movie_id INT)
 RETURNS INT
 DETERMINISTIC
+READS SQL DATA
 BEGIN
     DECLARE booking_count INT;
     
@@ -160,6 +211,7 @@ DELIMITER //
 CREATE FUNCTION IsSeatAvailable(p_seat_id INT, p_show_id INT)
 RETURNS BOOLEAN
 DETERMINISTIC
+READS SQL DATA
 BEGIN
     DECLARE is_available BOOLEAN;
     
@@ -178,20 +230,24 @@ DELIMITER ;
 -- TRIGGERS
 -- ============================================
 
+-- Create BookingLog table for audit
+CREATE TABLE IF NOT EXISTS BookingLog (
+    log_id INT PRIMARY KEY AUTO_INCREMENT,
+    booking_id INT,
+    user_id INT,
+    action VARCHAR(50),
+    action_date DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
 -- 1. Trigger to automatically create payment record after booking
 DELIMITER //
 CREATE TRIGGER after_booking_insert
 AFTER INSERT ON Booking
 FOR EACH ROW
 BEGIN
-    DECLARE total_amt DECIMAL(10,2);
-    
-    -- Calculate amount from seats (will be 0 initially, updated by ticket inserts)
-    SET total_amt = 0;
-    
-    -- Insert payment record with pending status
+    -- Insert payment record with pending status and 0 amount (will be updated by tickets)
     INSERT INTO Payment (booking_id, amount, payment_date, payment_method, status)
-    VALUES (NEW.booking_id, total_amt, NOW(), 'Pending', 'Pending');
+    VALUES (NEW.booking_id, 0, NOW(), 'Pending', 'Pending');
 END //
 DELIMITER ;
 
@@ -244,14 +300,6 @@ END //
 DELIMITER ;
 
 -- 4. Trigger to log booking cancellations
-CREATE TABLE BookingLog (
-    log_id INT PRIMARY KEY AUTO_INCREMENT,
-    booking_id INT,
-    user_id INT,
-    action VARCHAR(50),
-    action_date DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-
 DELIMITER //
 CREATE TRIGGER before_booking_delete
 BEFORE DELETE ON Booking
@@ -263,47 +311,22 @@ END //
 DELIMITER ;
 
 -- ============================================
--- COMPLEX QUERIES FOR ANALYSIS
+-- VERIFY CREATION
 -- ============================================
 
--- Most popular movies by booking count
-SELECT 
-    m.title,
-    m.genre,
-    COUNT(DISTINCT b.booking_id) as total_bookings,
-    SUM(p.amount) as total_revenue
-FROM Movie m
-INNER JOIN ShowTable st ON m.movie_id = st.movie_id
-INNER JOIN Booking b ON st.show_id = b.show_id
-INNER JOIN Payment p ON b.booking_id = p.booking_id
-WHERE p.status = 'Success'
-GROUP BY m.movie_id
-ORDER BY total_bookings DESC;
+SELECT '✅ All procedures, functions, and triggers created successfully!' AS Status;
+SELECT '===========================================' AS '';
 
--- Theatre revenue comparison
-SELECT 
-    t.theatre_name,
-    t.location,
-    COUNT(DISTINCT b.booking_id) as total_bookings,
-    SUM(p.amount) as total_revenue,
-    AVG(p.amount) as avg_booking_value
-FROM Theatre t
-INNER JOIN Screen sc ON t.theatre_id = sc.theatre_id
-INNER JOIN ShowTable st ON sc.screen_id = st.screen_id
-INNER JOIN Booking b ON st.show_id = b.show_id
-INNER JOIN Payment p ON b.booking_id = p.booking_id
-WHERE p.status = 'Success'
-GROUP BY t.theatre_id;
+-- Show created procedures
+SELECT ROUTINE_NAME, ROUTINE_TYPE 
+FROM INFORMATION_SCHEMA.ROUTINES 
+WHERE ROUTINE_SCHEMA = 'movie_ticketing'
+ORDER BY ROUTINE_TYPE, ROUTINE_NAME;
 
--- Seat type preference analysis
-SELECT 
-    s.seat_type,
-    COUNT(t.ticket_id) as tickets_sold,
-    SUM(s.price) as total_revenue
-FROM Seat s
-INNER JOIN Ticket t ON s.seat_id = t.seat_id
-INNER JOIN Booking b ON t.booking_id = b.booking_id
-INNER JOIN Payment p ON b.booking_id = p.booking_id
-WHERE p.status = 'Success'
-GROUP BY s.seat_type
-ORDER BY tickets_sold DESC;
+SELECT '===========================================' AS '';
+
+-- Show created triggers
+SELECT TRIGGER_NAME, EVENT_MANIPULATION, EVENT_OBJECT_TABLE
+FROM INFORMATION_SCHEMA.TRIGGERS
+WHERE TRIGGER_SCHEMA = 'movie_ticketing'
+ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME;

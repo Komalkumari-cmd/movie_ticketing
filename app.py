@@ -10,7 +10,7 @@ app.secret_key = 'your_secret_key_here'
 DB_CONFIG = {
     'host': 'localhost',
     'user': 'root',
-    'password': 'YOURPASSWORD',  # Change this 
+    'password': 'Vidu@2102',  # Change this 
     'database': 'movie_ticketing'
 }
 
@@ -78,20 +78,11 @@ def select_seats(show_id):
     """, (show_id,))
     show = cursor.fetchone()
     
-    # Get available seats (seats not already booked for this show)
-    cursor.execute("""
-        SELECT s.seat_id, s.seat_number, s.seat_type, s.price
-        FROM Seat s
-        WHERE s.screen_id = %s
-        AND s.seat_id NOT IN (
-            SELECT tk.seat_id
-            FROM Ticket tk
-            INNER JOIN Booking b ON tk.booking_id = b.booking_id
-            WHERE b.show_id = %s
-        )
-        ORDER BY s.seat_number
-    """, (show['screen_id'], show_id))
-    seats = cursor.fetchall()
+    # Get available seats using stored procedure
+    cursor.callproc('GetAvailableSeats', [show_id])
+    seats = []
+    for result in cursor.stored_results():
+        seats = result.fetchall()
     
     cursor.close()
     conn.close()
@@ -163,33 +154,18 @@ def user_profile(user_id):
         flash('User not found', 'error')
         return redirect(url_for('index'))
     
-    # Get booking history
-    cursor.execute("""
-        SELECT b.booking_id, m.title, t.theatre_name,
-               st.showdate, st.show_time, p.amount, p.status,
-               b.booking_date,
-               GROUP_CONCAT(s.seat_number ORDER BY s.seat_number) AS seats
-        FROM Booking b
-        INNER JOIN ShowTable st ON b.show_id = st.show_id
-        INNER JOIN Movie m ON st.movie_id = m.movie_id
-        INNER JOIN Screen sc ON st.screen_id = sc.screen_id
-        INNER JOIN Theatre t ON sc.theatre_id = t.theatre_id
-        INNER JOIN Payment p ON b.booking_id = p.booking_id
-        LEFT JOIN Ticket tk ON b.booking_id = tk.booking_id
-        LEFT JOIN Seat s ON tk.seat_id = s.seat_id
-        WHERE b.user_id = %s
-        GROUP BY b.booking_id, m.title, t.theatre_name, st.showdate, 
-                 st.show_time, p.amount, p.status, b.booking_date
-        ORDER BY b.booking_date DESC
-    """, (user_id,))
-    bookings = cursor.fetchall()
+    # Get booking history using stored procedure
+    cursor.callproc('GetUserBookings', [user_id])
+    bookings = []
+    for result in cursor.stored_results():
+        bookings = result.fetchall()
     
     cursor.close()
     conn.close()
     
     return render_template('user_profile.html', user=user, bookings=bookings)
 
-# Create booking
+# Create booking using stored procedure
 @app.route('/book', methods=['POST'])
 def create_booking():
     data = request.json
@@ -201,36 +177,19 @@ def create_booking():
         return jsonify({'error': 'Missing required fields'}), 400
     
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor()
     
     try:
-        # Create booking
-        cursor.execute("""
-            INSERT INTO Booking (user_id, show_id, booking_date)
-            VALUES (%s, %s, NOW())
-        """, (user_id, show_id))
-        booking_id = cursor.lastrowid
+        # Convert seat_ids list to comma-separated string
+        seat_ids_str = ','.join(map(str, seat_ids))
         
-        # Calculate total amount and create tickets
-        total_amount = 0
-        for seat_id in seat_ids:
-            # Get seat price
-            cursor.execute("SELECT price FROM Seat WHERE seat_id = %s", (seat_id,))
-            seat = cursor.fetchone()
-            if seat:
-                total_amount += float(seat['price'])
-                
-                # Create ticket
-                cursor.execute("""
-                    INSERT INTO Ticket (booking_id, seat_id)
-                    VALUES (%s, %s)
-                """, (booking_id, seat_id))
+        # Call stored procedure (triggers will handle payment creation and amount updates)
+        args = [user_id, show_id, seat_ids_str, 0, 0.0]
+        result = cursor.callproc('CreateBooking', args)
         
-        # Create payment record
-        cursor.execute("""
-            INSERT INTO Payment (booking_id, amount, payment_date, payment_method, status)
-            VALUES (%s, %s, NOW(), 'Pending', 'Pending')
-        """, (booking_id, total_amount))
+        # Get output parameters (booking_id is args[3], total_amount is args[4])
+        booking_id = result[3]
+        total_amount = result[4]
         
         conn.commit()
         cursor.close()
@@ -239,7 +198,7 @@ def create_booking():
         return jsonify({
             'success': True,
             'booking_id': booking_id,
-            'total_amount': total_amount
+            'total_amount': float(total_amount)
         })
     except Exception as e:
         conn.rollback()
@@ -267,7 +226,7 @@ def payment_page(booking_id):
     conn.close()
     return render_template('payment.html', booking=booking)
 
-# Process payment
+# Process payment using stored procedure
 @app.route('/process_payment', methods=['POST'])
 def process_payment():
     booking_id = request.form['booking_id']
@@ -276,11 +235,8 @@ def process_payment():
     conn = get_db_connection()
     cursor = conn.cursor()
     
-    cursor.execute("""
-        UPDATE Payment
-        SET payment_method = %s, status = 'Success', payment_date = NOW()
-        WHERE booking_id = %s
-    """, (payment_method, booking_id))
+    # Call stored procedure to update payment status
+    cursor.callproc('UpdatePaymentStatus', [booking_id, payment_method, 'Success'])
     
     conn.commit()
     cursor.close()
